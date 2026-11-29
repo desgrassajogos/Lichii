@@ -47,6 +47,26 @@ BufferCache<P>::BufferCache(Tegra::MaxwellDeviceMemoryManager& device_memory_, R
     void(slot_buffers.insert(runtime, NullBufferParams{}));
     gpu_modified_ranges.Clear();
     inline_buffer_id = NULL_BUFFER_ID;
+
+    // Initialize early GPU->RAM preflush state
+    const char* env_preflush = std::getenv("EDEN_NX2_PREFLUSH");
+    const bool kill_switch_on = env_preflush ? (std::atoi(env_preflush) != 0)
+                                             : Settings::values.nx2_preflush.GetValue();
+    if constexpr (!IS_OPENGL && USE_MEMORY_MAPS) {
+        if (kill_switch_on &&
+            runtime.CreatePreflushStaging(size_t{kPreflushMaxHotPages} * 2 * 4096,
+                                          preflush_staging_base_,
+                                          preflush_non_coherent_atom_size_)) {
+            preflush_free_list_.reserve(kPreflushMaxHotPages);
+            for (u16 i = kPreflushMaxHotPages; i > 0; --i) {
+                preflush_free_list_.push_back(static_cast<u16>(i - 1));
+            }
+            preflush_hot_index_l1_.resize(kPreflushMaxPages / kPreflushL2Pages);
+            preflush_hot_pages_bitset_.assign((kPreflushMaxPages + 63) / 64, 0);
+            preflush_queued_.reserve(64);
+            preflush_enabled = true;
+        }
+    }
 #ifdef LICHII_LEGACY
     immediately_free = (Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive);
 #endif
@@ -124,6 +144,11 @@ void BufferCache<P>::TickFrame() {
         return;
     }
     runtime.TickFrame(slot_buffers);
+    if (preflush_enabled) {
+        std::scoped_lock lock{mutex};
+        RecordQueuedPreflushesLocked();
+        BeginFrameLocked();
+    }
     frame_created_buffers.clear();
     native_indirect_uniforms_this_frame.clear();
     static const bool mem_trace = std::getenv("EDEN_NX2_MEM_TRACE") != nullptr;
@@ -249,6 +274,10 @@ void BufferCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size
 template <class P>
 void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu_data,
                                  bool engine_write) {
+    if (preflush_enabled) {
+        PreflushBump(preflush_stats_.preflush_invalidations_by_write);
+        InvalidatePreflushRangeLocked(device_addr, size);
+    }
     Nx2NoteListHostWrite(device_addr, size);
     NoteUniformWrite(device_addr, size);
     // EDEN_NX2_READ_CHECK: a newer value where an early download landed, as ClearDownload
@@ -600,6 +629,23 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
 
 template <class P>
 void BufferCache<P>::DownloadMemoryForRead(DAddr device_addr, u64 size) {
+    const auto dl_start = std::chrono::steady_clock::now();
+    if (preflush_enabled && size > 0) {
+        const DAddr end = device_addr + size;
+        for (DAddr page_addr = Common::AlignDown(device_addr, DEVICE_PAGESIZE); page_addr < end;
+             page_addr += DEVICE_PAGESIZE) {
+            const u32 page = static_cast<u32>(page_addr >> 12);
+            const u32 req_off = static_cast<u32>(std::max(device_addr, page_addr) - page_addr);
+            const u32 req_end =
+                static_cast<u32>(std::min(end, page_addr + DEVICE_PAGESIZE) - page_addr);
+            const u32 req_len = req_end - req_off;
+            if (PreflushHotBitTest(page)) {
+                if (u8* const dst = device_memory.GetPointer<u8>(page_addr)) {
+                    TryConsumePreflush(page_addr, req_off, req_len, dst);
+                }
+            }
+        }
+    }
     if constexpr (IS_OPENGL || !USE_MEMORY_MAPS) {
         DownloadMemory(device_addr, size);
     } else {
@@ -620,6 +666,23 @@ void BufferCache<P>::DownloadMemoryForRead(DAddr device_addr, u64 size) {
         const auto extra = AdjacentReadRanges(device_addr, size);
         RecordReadDownload(ranges, own, false, extra);
     }
+    if (preflush_enabled && size > 0) {
+        const DAddr end = device_addr + size;
+        for (DAddr page_addr = Common::AlignDown(device_addr, DEVICE_PAGESIZE); page_addr < end;
+             page_addr += DEVICE_PAGESIZE) {
+            const u32 page = static_cast<u32>(page_addr >> 12);
+            const u32 req_off = static_cast<u32>(std::max(device_addr, page_addr) - page_addr);
+            const u32 req_end =
+                static_cast<u32>(std::min(end, page_addr + DEVICE_PAGESIZE) - page_addr);
+            OnSyncDownloadLocked(page, req_off, req_end - req_off);
+            NoteHostRead(page);
+        }
+    }
+    const auto dl_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - dl_start)
+                           .count();
+    preflush_stats_.preflush_download_wait_ns.fetch_add(static_cast<u64>(dl_ns),
+                                                       std::memory_order_relaxed);
 }
 
 template <class P>
@@ -1637,6 +1700,9 @@ bool BufferCache<P>::DMACopy(
     for (const auto& pair : tmp_intervals) {
         gpu_modified_ranges.Add(pair.first, pair.second);
         NoteReadBackWrite(pair.first, pair.second);
+        if (preflush_enabled) {
+            MaybeQueuePreflushLocked(pair.first, pair.second);
+        }
     }
     // The copy rewrites all of the destination, not only the bytes that came from GPU-written
     // source data: a command list page's copy taken before it no longer holds the page.
@@ -3665,6 +3731,9 @@ void BufferCache<P>::MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u3
     NoteUniformWrite(device_addr, size);
     MarkVertexBuffersStale(device_addr, size);
     gpu_modified_ranges.Add(device_addr, size);
+    if (preflush_enabled) {
+        MaybeQueuePreflushLocked(device_addr, size);
+    }
     const bool ampere = Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
     if (ampere) {
         // Before QueueFenceDownload arms read traps: guest reads skip the buffer cache's lock on
@@ -4730,6 +4799,11 @@ void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
     read_trapped_ranges.Subtract(slot_buffers[buffer_id].CpuAddr(),
                                  slot_buffers[buffer_id].SizeBytes());
     cpu_read_ranges.Subtract(slot_buffers[buffer_id].CpuAddr(), slot_buffers[buffer_id].SizeBytes());
+    if (preflush_enabled) {
+        PreflushBump(preflush_stats_.preflush_invalidations_by_delete);
+        InvalidatePreflushRangeLocked(slot_buffers[buffer_id].CpuAddr(),
+                                      slot_buffers[buffer_id].SizeBytes());
+    }
     const auto scalar_replace = [buffer_id](Binding& binding) {
         if (binding.buffer_id == buffer_id) {
             binding.buffer_id = BufferId{};
@@ -5068,6 +5142,553 @@ std::pair<typename BufferCache<P>::Buffer*, u32> BufferCache<P>::GetDrawIndirect
     auto& buffer = slot_buffers[channel_state->indirect_buffer_binding.buffer_id];
     return std::make_pair(&buffer,
                           buffer.Offset(channel_state->indirect_buffer_binding.device_addr));
+}
+
+template <class P>
+PreflushHotPageState* BufferCache<P>::FindHotPageState(u32 page) noexcept {
+    if (page >= kPreflushMaxPages) {
+        return nullptr;
+    }
+    const size_t l1 = page / kPreflushL2Pages;
+    if (l1 >= preflush_hot_index_l1_.size() || !preflush_hot_index_l1_[l1]) {
+        return nullptr;
+    }
+    const u16 idx = (*preflush_hot_index_l1_[l1])[page % kPreflushL2Pages];
+    return idx == kPreflushNoState ? nullptr : &preflush_pool_[idx];
+}
+
+template <class P>
+void BufferCache<P>::SetHotIndex(u32 page, u16 idx) {
+    const size_t l1 = page / kPreflushL2Pages;
+    if (!preflush_hot_index_l1_[l1]) {
+        preflush_hot_index_l1_[l1] = std::make_unique<std::array<u16, kPreflushL2Pages>>();
+        preflush_hot_index_l1_[l1]->fill(kPreflushNoState);
+    }
+    (*preflush_hot_index_l1_[l1])[page % kPreflushL2Pages] = idx;
+}
+
+template <class P>
+size_t BufferCache<P>::SlotStagingOffset(PreflushHotPageState* st, u8 slot) const noexcept {
+    const size_t pool_index = static_cast<size_t>(st - preflush_pool_.data());
+    return (pool_index * 2 + slot) * 4096;
+}
+
+template <class P>
+void* BufferCache<P>::SlotMappedPtr(PreflushHotPageState* st, u8 slot) const noexcept {
+    return preflush_staging_base_ + SlotStagingOffset(st, slot);
+}
+
+template <class P>
+u32 BufferCache<P>::RoundUpToAtom(u32 len) const noexcept {
+    const u32 atom = static_cast<u32>(preflush_non_coherent_atom_size_);
+    return std::min<u32>((len + atom - 1) / atom * atom, 4096);
+}
+
+template <class P>
+bool BufferCache<P>::SlotDmaInFlight(const PreflushStagingSlot& s) const noexcept {
+    if constexpr (!IS_OPENGL && USE_MEMORY_MAPS) {
+        return s.signal_tick != 0 && !runtime.PreflushIsTickCompleted(s.signal_tick);
+    } else {
+        return false;
+    }
+}
+
+template <class P>
+bool BufferCache<P>::IsExpirableLocked(const PreflushHotPageState& st) const noexcept {
+    for (const PreflushStagingSlot& s : st.slots) {
+        if (s.cpu_readers > 0 || s.queued || SlotDmaInFlight(s)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <class P>
+void BufferCache<P>::ReleaseHotPageLocked(u16 idx) noexcept {
+    PreflushHotPageState& st = preflush_pool_[idx];
+    PreflushHotBitClear(st.phys_page);
+    SetHotIndex(st.phys_page, kPreflushNoState);
+    st = PreflushHotPageState{};
+    preflush_pool_in_use_[idx] = false;
+    preflush_free_list_.push_back(idx);
+}
+
+template <class P>
+void BufferCache<P>::PromoteLocked(u32 page) {
+    u16 idx;
+    if (!preflush_free_list_.empty()) {
+        idx = preflush_free_list_.back();
+        preflush_free_list_.pop_back();
+    } else {
+        u16 victim = kPreflushNoState;
+        u64 oldest = ~0ull;
+        for (u16 i = 0; i < kPreflushMaxHotPages; ++i) {
+            if (preflush_pool_in_use_[i] && preflush_pool_[i].last_read_frame < oldest &&
+                IsExpirableLocked(preflush_pool_[i])) {
+                oldest = preflush_pool_[i].last_read_frame;
+                victim = i;
+            }
+        }
+        if (victim == kPreflushNoState) {
+            PreflushBump(preflush_stats_.promote_failed_pool_full);
+            return;
+        }
+        ReleaseHotPageLocked(victim);
+        idx = preflush_free_list_.back();
+        preflush_free_list_.pop_back();
+    }
+    PreflushHotPageState& st = preflush_pool_[idx];
+    st = PreflushHotPageState{};
+    st.phys_page = page;
+    st.last_read_frame = preflush_frame_;
+    preflush_pool_in_use_[idx] = true;
+    SetHotIndex(page, idx);
+    PreflushHotBitSet(page);
+}
+
+template <class P>
+void BufferCache<P>::NoteHostRead(u32 page) {
+    if (!preflush_enabled || page >= kPreflushMaxPages) {
+        return;
+    }
+    if (PreflushHotPageState* st = FindHotPageState(page)) {
+        st->last_read_frame = preflush_frame_;
+        return;
+    }
+    PreflushCandidate& c = preflush_candidates_[page];
+    if (c.hits == 0 || preflush_frame_ - c.first_frame > kPreflushPromoteWindow) {
+        c.hits = 0;
+        c.first_frame = preflush_frame_;
+    }
+    if (++c.hits >= kPreflushPromoteHits) {
+        preflush_candidates_.erase(page);
+        PromoteLocked(page);
+    }
+}
+
+template <class P>
+void BufferCache<P>::BeginFrameLocked() {
+    ++preflush_frame_;
+    preflush_budget_ = kPreflushPerFrame;
+
+    for (u32 n = 0; n < kPreflushSweepPerFrame; ++n) {
+        const u16 i = static_cast<u16>(preflush_sweep_cursor_);
+        preflush_sweep_cursor_ = (preflush_sweep_cursor_ + 1) % kPreflushMaxHotPages;
+        if (!preflush_pool_in_use_[i]) {
+            continue;
+        }
+        PreflushHotPageState& st = preflush_pool_[i];
+        if (preflush_frame_ - st.last_read_frame > kPreflushExpireFrames &&
+            IsExpirableLocked(st)) {
+            ReleaseHotPageLocked(i);
+            PreflushBump(preflush_stats_.pages_expired);
+        }
+    }
+    if ((preflush_frame_ & 0xFF) == 0) {
+        std::erase_if(preflush_candidates_, [&](const auto& kv) {
+            return preflush_frame_ - kv.second.first_frame > kPreflushPromoteWindow;
+        });
+    }
+    static const bool log_preflush = std::getenv("EDEN_NX2_PREFLUSH_LOG") != nullptr;
+    if (log_preflush) {
+        LOG_INFO(HW_GPU,
+                 "Preflush frame {}: hits={} waits={} stale={} partial={} lost_race={} "
+                 "other_slice={} cpu_dirty={} throttled={} no_slot={}",
+                 preflush_frame_,
+                 preflush_stats_.preflush_hits.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_waits.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_stale.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_partial.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_lost_race.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_other_slice.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_cpu_dirty.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_throttled.load(std::memory_order_relaxed),
+                 preflush_stats_.preflush_no_slot.load(std::memory_order_relaxed));
+    }
+}
+
+template <class P>
+void BufferCache<P>::CancelQueuedLocked(u32 page) {
+    if (std::erase_if(preflush_queued_, [&](const PreflushQueuedCopy& q) {
+            return q.page == page;
+        }) > 0) {
+        ++preflush_budget_;
+    }
+}
+
+template <class P>
+void BufferCache<P>::InvalidatePreflushRangeLocked(DAddr addr, size_t size) {
+    if (!preflush_enabled || size == 0) {
+        return;
+    }
+    const u64 first_page = addr >> 12;
+    const u64 last_page = (addr + size - 1) >> 12;
+    if (last_page >= kPreflushMaxPages) {
+        PreflushBump(preflush_stats_.preflush_out_of_range);
+        return;
+    }
+    const size_t first_word = static_cast<size_t>(first_page >> 6);
+    const size_t last_word = static_cast<size_t>(last_page >> 6);
+    for (size_t w = first_word; w <= last_word; ++w) {
+        u64 bits = preflush_hot_pages_bitset_[w];
+        if (w == first_word) {
+            bits &= (~u64{0}) << (first_page & 63);
+        }
+        if (w == last_word) {
+            const u32 shift = static_cast<u32>(63 - (last_page & 63));
+            bits &= (~u64{0}) >> shift;
+        }
+        while (bits != 0) {
+            const u32 bit = static_cast<u32>(std::countr_zero(bits));
+            bits &= bits - 1;
+            const u32 page = static_cast<u32>((w << 6) | bit);
+            if (PreflushHotPageState* st = FindHotPageState(page)) {
+                ++st->write_epoch;
+                for (PreflushStagingSlot& s : st->slots) {
+                    if (s.queued) {
+                        s.queued = false;
+                        CancelQueuedLocked(page);
+                    }
+                    s.valid = false;
+                }
+            }
+        }
+    }
+}
+
+template <class P>
+void BufferCache<P>::MaybeQueuePreflushLocked(DAddr addr, size_t size) {
+    if (!preflush_enabled || size == 0) {
+        return;
+    }
+    const u64 first_page = addr >> 12;
+    const u64 last_page = (addr + size - 1) >> 12;
+    if (last_page >= kPreflushMaxPages) {
+        PreflushBump(preflush_stats_.preflush_out_of_range);
+        return;
+    }
+    const DAddr end = addr + size;
+    const size_t first_word = static_cast<size_t>(first_page >> 6);
+    const size_t last_word = static_cast<size_t>(last_page >> 6);
+    for (size_t w = first_word; w <= last_word; ++w) {
+        u64 bits = preflush_hot_pages_bitset_[w];
+        if (w == first_word) {
+            bits &= (~u64{0}) << (first_page & 63);
+        }
+        if (w == last_word) {
+            const u32 shift = static_cast<u32>(63 - (last_page & 63));
+            bits &= (~u64{0}) >> shift;
+        }
+        while (bits != 0) {
+            const u32 bit = static_cast<u32>(std::countr_zero(bits));
+            bits &= bits - 1;
+            const u32 page = static_cast<u32>((w << 6) | bit);
+            PreflushHotPageState* st = FindHotPageState(page);
+            if (!st) {
+                continue;
+            }
+            ++st->write_epoch;
+            const DAddr pstart = static_cast<DAddr>(page) << 12;
+            const u32 lo = static_cast<u32>(std::max(addr, pstart) - pstart);
+            const u32 hi = static_cast<u32>(std::min(end, pstart + 4096) - pstart);
+
+            bool handled = false;
+            for (u8 i = 0; i < 2 && !handled; ++i) {
+                PreflushStagingSlot& s = st->slots[i];
+                if (!s.queued) {
+                    continue;
+                }
+                if (lo <= s.offset + s.size && hi >= s.offset) {
+                    const u32 nlo = std::min(lo, s.offset);
+                    const u32 nhi = std::max(hi, s.offset + s.size);
+                    s.offset = nlo;
+                    s.size = nhi - nlo;
+                } else {
+                    s.queued = false;
+                    CancelQueuedLocked(page);
+                    PreflushBump(preflush_stats_.preflush_dropped_disjoint);
+                }
+                handled = true;
+            }
+            if (handled) {
+                continue;
+            }
+            if (preflush_budget_ == 0) {
+                PreflushBump(preflush_stats_.preflush_throttled);
+                continue;
+            }
+            u8 chosen = 0xFF;
+            for (u8 i = 0; i < 2; ++i) {
+                const PreflushStagingSlot& s = st->slots[i];
+                if (s.cpu_readers > 0 || s.queued) {
+                    continue;
+                }
+                if (!SlotDmaInFlight(s)) {
+                    chosen = i;
+                    break;
+                }
+            }
+            if (chosen == 0xFF) {
+                PreflushBump(preflush_stats_.preflush_no_slot);
+                continue;
+            }
+            --preflush_budget_;
+            PreflushStagingSlot& s = st->slots[chosen];
+            s.valid = false;
+            s.queued = true;
+            s.offset = lo;
+            s.size = hi - lo;
+            preflush_queued_.push_back({page, chosen});
+        }
+    }
+}
+
+template <class P>
+void BufferCache<P>::RecordQueuedPreflushesLocked() {
+    if constexpr (!IS_OPENGL && USE_MEMORY_MAPS) {
+        if (!preflush_enabled || preflush_queued_.empty()) {
+            return;
+        }
+        std::vector<PreflushQueuedCopy> batch;
+        batch.swap(preflush_queued_);
+
+        preflush_recorded_scratch_.assign(batch.size(), 0);
+        std::vector<typename Runtime::PreflushCopyRegion> regions(batch.size());
+        for (size_t n = 0; n < batch.size(); ++n) {
+            const PreflushQueuedCopy& q = batch[n];
+            PreflushHotPageState* st = FindHotPageState(q.page);
+            if (!st) {
+                continue;
+            }
+            const PreflushStagingSlot& s = st->slots[q.slot_idx];
+            const DAddr page_addr = static_cast<DAddr>(q.page) << 12;
+            const BufferId buf_id = page_table[page_addr >> CACHING_PAGEBITS];
+            if (!buf_id) {
+                continue;
+            }
+            Buffer& src_buf = slot_buffers[buf_id];
+            const u32 buf_off = src_buf.Offset(page_addr);
+            src_buf.MarkUsage(buf_off + s.offset, s.size);
+            regions[n] = typename Runtime::PreflushCopyRegion{
+                .src_buffer = src_buf.Handle(),
+                .src_offset = buf_off + s.offset,
+                .dst_offset = SlotStagingOffset(st, q.slot_idx),
+                .size = s.size,
+            };
+        }
+
+        const bool any = runtime.RecordPreflushCopyBatch(regions, preflush_recorded_scratch_);
+
+        std::vector<u32> epochs(batch.size());
+        for (size_t n = 0; n < batch.size(); ++n) {
+            if (PreflushHotPageState* st = FindHotPageState(batch[n].page)) {
+                epochs[n] = st->write_epoch;
+            }
+        }
+
+        u64 tick = 0;
+        if (any) {
+            tick = runtime.PreflushCurrentTick();
+            for (size_t n = 0; n < batch.size(); ++n) {
+                if (!preflush_recorded_scratch_[n]) {
+                    continue;
+                }
+                if (PreflushHotPageState* st = FindHotPageState(batch[n].page)) {
+                    st->slots[batch[n].slot_idx].signal_tick = tick;
+                }
+            }
+            runtime.PreflushFlush();
+        }
+
+        for (size_t n = 0; n < batch.size(); ++n) {
+            PreflushHotPageState* st = FindHotPageState(batch[n].page);
+            if (!st) {
+                continue;
+            }
+            PreflushStagingSlot& s = st->slots[batch[n].slot_idx];
+            if (!s.queued) {
+                continue;
+            }
+            s.queued = false;
+            if (!preflush_recorded_scratch_[n]) {
+                s.valid = false;
+                PreflushBump(preflush_stats_.preflush_record_skipped);
+                continue;
+            }
+            s.write_epoch = epochs[n];
+            s.signal_tick = tick;
+            s.valid = true;
+            st->latest_slot = batch[n].slot_idx;
+        }
+    }
+}
+
+template <class P>
+void BufferCache<P>::OnSyncDownloadLocked(u32 page, u32 off, u32 len) {
+    if (!preflush_enabled) {
+        return;
+    }
+    PreflushHotPageState* st = FindHotPageState(page);
+    if (!st) {
+        return;
+    }
+    for (PreflushStagingSlot& s : st->slots) {
+        const bool overlaps = off < s.offset + s.size && s.offset < off + len;
+        if (!overlaps) {
+            continue;
+        }
+        if (s.queued) {
+            s.queued = false;
+            CancelQueuedLocked(page);
+            PreflushBump(preflush_stats_.preflush_cancelled_by_sync);
+        }
+        s.valid = false;
+    }
+}
+
+template <class P>
+bool BufferCache<P>::TryConsumePreflush(DAddr page_addr, u32 req_off, u32 req_len,
+                                        void* guest_ram_dst) {
+    if constexpr (!IS_OPENGL && USE_MEMORY_MAPS) {
+        if (!preflush_enabled) {
+            return false;
+        }
+        const u32 page = static_cast<u32>(page_addr >> 12);
+        PreflushHotPageState* st = FindHotPageState(page);
+        if (!st) {
+            return false;
+        }
+        const u8 slot_idx = st->latest_slot;
+        PreflushStagingSlot& s = st->slots[slot_idx];
+        if (!s.valid) {
+            if (st->slots[0].queued || st->slots[1].queued) {
+                PreflushBump(preflush_stats_.preflush_miss_not_yet_recorded);
+            } else {
+                PreflushBump(preflush_stats_.preflush_stale);
+            }
+            return false;
+        }
+        if (s.write_epoch != st->write_epoch) {
+            PreflushBump(preflush_stats_.preflush_stale);
+            return false;
+        }
+        if (!gpu_modified_ranges.Intersects(page_addr + s.offset, s.size)) {
+            s.valid = false;
+            return false;
+        }
+        if (req_off >= s.offset + s.size || s.offset >= req_off + req_len) {
+            PreflushBump(preflush_stats_.preflush_other_slice);
+            return false;
+        }
+        if (memory_tracker.IsRegionCpuModified(page_addr + s.offset, s.size)) {
+            s.valid = false;
+            PreflushBump(preflush_stats_.preflush_cpu_dirty);
+            return false;
+        }
+
+        ++s.cpu_readers;
+        const u64 target_tick = s.signal_tick;
+        const u32 target_epoch = s.write_epoch;
+        const u32 off = s.offset;
+        const u32 len = s.size;
+        void* const src = SlotMappedPtr(st, slot_idx);
+        const size_t staging_off = SlotStagingOffset(st, slot_idx);
+
+        static const bool profile_preflush = std::getenv("NX2_PREFLUSH_PROFILE") != nullptr;
+        const auto hold_start =
+            profile_preflush ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+        if (!runtime.PreflushIsTickCompleted(target_tick)) {
+            runtime.PreflushWaitTick(target_tick);
+            PreflushBump(preflush_stats_.preflush_waits);
+        }
+        runtime.InvalidatePreflushStaging(staging_off, RoundUpToAtom(len));
+        if (profile_preflush) {
+            const auto held_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - hold_start)
+                                     .count();
+            preflush_stats_.preflush_try_consume_lock_held_ns.fetch_add(
+                static_cast<u64>(held_ns), std::memory_order_relaxed);
+        }
+
+        --s.cpu_readers;
+
+        if (!s.valid) {
+            PreflushBump(preflush_stats_.preflush_lost_race);
+            return false;
+        }
+        if (st->write_epoch != target_epoch) {
+            s.valid = false;
+            PreflushBump(preflush_stats_.preflush_stale);
+            return false;
+        }
+        if (memory_tracker.IsRegionCpuModified(page_addr + off, len)) {
+            s.valid = false;
+            PreflushBump(preflush_stats_.preflush_cpu_dirty);
+            return false;
+        }
+        static const bool verify_preflush = std::getenv("NX2_PREFLUSH_VERIFY") != nullptr;
+        if (verify_preflush) {
+            const BufferId buf_id = page_table[page_addr >> CACHING_PAGEBITS];
+            if (buf_id) {
+                Buffer& src_buf = slot_buffers[buf_id];
+                auto verify_staging = runtime.DownloadStagingBuffer(len);
+                const BufferCopy verify_copy{
+                    .src_offset = src_buf.Offset(page_addr) + off,
+                    .dst_offset = verify_staging.offset,
+                    .size = len,
+                };
+                runtime.CopyBuffer(verify_staging.buffer, src_buf, std::span{&verify_copy, 1},
+                                   true);
+                runtime.FinishForHostRead();
+                const u8* const preflush_bytes = static_cast<const u8*>(src);
+                const u8* const sync_bytes = verify_staging.mapped_span.data();
+                u32 min_diff = ~u32{0};
+                u32 max_diff = 0;
+                for (u32 b = 0; b < len; ++b) {
+                    if (preflush_bytes[b] != sync_bytes[b]) {
+                        min_diff = std::min(min_diff, b);
+                        max_diff = std::max(max_diff, b);
+                    }
+                }
+                if (min_diff != ~u32{0}) {
+                    const u64 mismatches =
+                        preflush_stats_.preflush_verify_mismatch.fetch_add(1,
+                                                                           std::memory_order_relaxed) +
+                        1;
+                    if (mismatches <= 20) {
+                        LOG_ERROR(HW_GPU,
+                                  "Preflush verify mismatch #{}: addr=0x{:x} off={} len={} "
+                                  "epoch={} tick={} diff=[{}, {}]",
+                                  mismatches, page_addr, off, len, target_epoch, target_tick,
+                                  min_diff, max_diff);
+                    }
+                    s.valid = false;
+                    return false;
+                }
+            }
+        }
+        std::memcpy(static_cast<u8*>(guest_ram_dst) + off, src, len);
+        s.valid = false;
+        gpu_modified_ranges.Subtract(page_addr + off, len);
+        if (!gpu_modified_ranges.Intersects(page_addr, DEVICE_PAGESIZE)) {
+            memory_tracker.UnmarkRegionAsGpuModified(page_addr, DEVICE_PAGESIZE);
+        }
+        NoteHostRead(page);
+        PreflushBump(preflush_stats_.preflush_hits);
+
+        const bool covers = off <= req_off && req_off + req_len <= off + len;
+        if (!covers) {
+            PreflushBump(preflush_stats_.preflush_partial);
+        }
+        return covers;
+    } else {
+        (void)page_addr;
+        (void)req_off;
+        (void)req_len;
+        (void)guest_ram_dst;
+        return false;
+    }
 }
 
 } // namespace VideoCommon

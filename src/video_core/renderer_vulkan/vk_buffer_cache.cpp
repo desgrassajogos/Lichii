@@ -947,4 +947,111 @@ vk::Buffer BufferCacheRuntime::CreateNullBuffer() {
     return ret;
 }
 
+bool BufferCacheRuntime::CreatePreflushStaging(size_t size, u8*& out_mapped, u64& out_atom_size) {
+    out_mapped = nullptr;
+    out_atom_size = 1;
+    if (preflush_staging_buffer != VK_NULL_HANDLE) {
+        out_mapped = preflush_staging_mapped;
+        out_atom_size = std::max<u64>(1, device.GetPhysical().GetProperties().limits.nonCoherentAtomSize);
+        return true;
+    }
+    const VkBufferCreateInfo ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices = nullptr,
+    };
+    const VmaAllocationCreateInfo alloc_ci{
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        .preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        .memoryTypeBits = 0,
+        .pool = VK_NULL_HANDLE,
+        .pUserData = nullptr,
+        .priority = 0.f,
+    };
+    VmaAllocationInfo info{};
+    const VkResult res = vmaCreateBuffer(memory_allocator.Allocator(), &ci, &alloc_ci,
+                                         &preflush_staging_buffer, &preflush_staging_allocation,
+                                         &info);
+    if (res != VK_SUCCESS || info.pMappedData == nullptr) {
+        DestroyPreflushStaging();
+        return false;
+    }
+    preflush_staging_mapped = static_cast<u8*>(info.pMappedData);
+    out_mapped = preflush_staging_mapped;
+    out_atom_size = std::max<u64>(1, device.GetPhysical().GetProperties().limits.nonCoherentAtomSize);
+    return true;
+}
+
+void BufferCacheRuntime::DestroyPreflushStaging() {
+    if (preflush_staging_buffer != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(memory_allocator.Allocator(), preflush_staging_buffer,
+                         preflush_staging_allocation);
+        preflush_staging_buffer = VK_NULL_HANDLE;
+        preflush_staging_allocation = VK_NULL_HANDLE;
+        preflush_staging_mapped = nullptr;
+    }
+}
+
+void BufferCacheRuntime::InvalidatePreflushStaging(size_t offset, size_t size) {
+    if (preflush_staging_allocation != VK_NULL_HANDLE && size > 0) {
+        vmaInvalidateAllocation(memory_allocator.Allocator(), preflush_staging_allocation, offset,
+                                size);
+    }
+}
+
+bool BufferCacheRuntime::RecordPreflushCopyBatch(std::span<const PreflushCopyRegion> regions,
+                                                 std::span<u8> recorded) {
+    if (preflush_staging_buffer == VK_NULL_HANDLE || regions.empty()) {
+        return false;
+    }
+    const BufferArena::ImmediateScope immediate{arena};
+    arena.OutsideRenderPass();
+    bool any = false;
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& r = regions[i];
+        if (r.src_buffer == VK_NULL_HANDLE || r.size == 0) {
+            continue;
+        }
+        if (!any) {
+            arena.CopyBarrier(BufferArena::Barrier::PreCopy);
+            any = true;
+        }
+        const VkBufferCopy copy{
+            .srcOffset = r.src_offset,
+            .dstOffset = r.dst_offset,
+            .size = r.size,
+        };
+        arena.Copy(r.src_buffer, preflush_staging_buffer, std::span{&copy, 1},
+                   BufferArena::CopyMode::Plain, false);
+        recorded[i] = 1;
+    }
+    if (any) {
+        arena.CopyBarrier(BufferArena::Barrier::HostRead);
+    }
+    return any;
+}
+
+u64 BufferCacheRuntime::PreflushCurrentTick() const noexcept {
+    return scheduler.CurrentTick();
+}
+
+bool BufferCacheRuntime::PreflushIsTickCompleted(u64 tick) const noexcept {
+    return scheduler.IsFree(tick);
+}
+
+void BufferCacheRuntime::PreflushWaitTick(u64 tick) {
+    scheduler.Wait(tick);
+}
+
+void BufferCacheRuntime::PreflushFlush() {
+    scheduler.Flush();
+}
+
 } // namespace Vulkan

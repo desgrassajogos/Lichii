@@ -180,6 +180,23 @@ public:
     /// to be done.
     [[nodiscard]] bool IsFreeNow(u64 tick);
 
+    struct PreflushCopyRegion {
+        VkBuffer src_buffer;
+        u64 src_offset;
+        u64 dst_offset;
+        u64 size;
+    };
+
+    bool CreatePreflushStaging(size_t size, u8*& out_mapped, u64& out_atom_size);
+    void DestroyPreflushStaging();
+    void InvalidatePreflushStaging(size_t offset, size_t size);
+    bool RecordPreflushCopyBatch(std::span<const PreflushCopyRegion> regions,
+                                 std::span<u8> recorded);
+    [[nodiscard]] u64 PreflushCurrentTick() const noexcept;
+    [[nodiscard]] bool PreflushIsTickCompleted(u64 tick) const noexcept;
+    void PreflushWaitTick(u64 tick);
+    void PreflushFlush();
+
     u64 GetDeviceLocalMemory() const;
 
     u64 GetDeviceMemoryUsage() const;
@@ -452,6 +469,10 @@ private:
     u32 max_dynamic_storage_buffers = (std::numeric_limits<u32>::max)();
 
     Nx2ListSlots nx2_list_slots{memory_allocator, scheduler, arena};
+
+    VkBuffer preflush_staging_buffer{VK_NULL_HANDLE};
+    VmaAllocation preflush_staging_allocation{VK_NULL_HANDLE};
+    u8* preflush_staging_mapped{nullptr};
 };
 
 struct BufferCacheParams {

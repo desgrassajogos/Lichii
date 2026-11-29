@@ -28,6 +28,7 @@
 
 #include "common/common_types.h"
 #include "common/spin_recursive_mutex.h"
+#include "video_core/buffer_cache/nx2_preflush.h"
 #include "common/div_ceil.h"
 #include "common/literals.h"
 #include "common/lru_cache.h"
@@ -1414,6 +1415,63 @@ private:
     boost::container::small_vector<std::pair<DAddr, u64>, 16> nx2_deferred_list_pages;
     bool nx2_collect_list_copies{};
     bool nx2_draw_indexed{};
+
+    // Early asynchronous GPU->RAM preflush for hot 4 KiB pages
+    static constexpr bool kPreflushFlushMayTakeCacheLock = false;
+    static constexpr u16 kPreflushNoState = 0xFFFF;
+    static constexpr u32 kPreflushMaxHotPages = 1024;
+    static constexpr u32 kPreflushPromoteHits = 3;
+    static constexpr u64 kPreflushPromoteWindow = 30;
+    static constexpr u64 kPreflushExpireFrames = 120;
+    static constexpr u32 kPreflushSweepPerFrame = 64;
+    static constexpr u32 kPreflushPerFrame = 64;
+    static constexpr size_t kPreflushMaxPages = (1ULL << 36) >> 12; // 64 GiB DAddr space
+    static constexpr size_t kPreflushL2Pages = 4096;
+
+    bool preflush_enabled{false};
+    std::array<PreflushHotPageState, kPreflushMaxHotPages> preflush_pool_{};
+    std::array<bool, kPreflushMaxHotPages> preflush_pool_in_use_{};
+    std::vector<u16> preflush_free_list_;
+    std::vector<std::unique_ptr<std::array<u16, kPreflushL2Pages>>> preflush_hot_index_l1_;
+    std::vector<u64> preflush_hot_pages_bitset_;
+    std::unordered_map<u32, PreflushCandidate> preflush_candidates_;
+    u8* preflush_staging_base_{nullptr};
+    u64 preflush_non_coherent_atom_size_{1};
+    std::vector<PreflushQueuedCopy> preflush_queued_;
+    std::vector<u8> preflush_recorded_scratch_;
+    u32 preflush_budget_{0};
+    u64 preflush_frame_{0};
+    u32 preflush_sweep_cursor_{0};
+    PreflushStats preflush_stats_{};
+
+    [[nodiscard]] bool PreflushHotBitTest(u32 page) const noexcept {
+        const size_t word = page >> 6;
+        return word < preflush_hot_pages_bitset_.size() &&
+               (preflush_hot_pages_bitset_[word] & (u64{1} << (page & 63))) != 0;
+    }
+    void PreflushHotBitSet(u32 page) noexcept {
+        preflush_hot_pages_bitset_[page >> 6] |= (u64{1} << (page & 63));
+    }
+    void PreflushHotBitClear(u32 page) noexcept {
+        preflush_hot_pages_bitset_[page >> 6] &= ~(u64{1} << (page & 63));
+    }
+    [[nodiscard]] PreflushHotPageState* FindHotPageState(u32 page) noexcept;
+    void SetHotIndex(u32 page, u16 idx);
+    [[nodiscard]] size_t SlotStagingOffset(PreflushHotPageState* st, u8 slot) const noexcept;
+    [[nodiscard]] void* SlotMappedPtr(PreflushHotPageState* st, u8 slot) const noexcept;
+    [[nodiscard]] u32 RoundUpToAtom(u32 len) const noexcept;
+    [[nodiscard]] bool SlotDmaInFlight(const PreflushStagingSlot& s) const noexcept;
+    [[nodiscard]] bool IsExpirableLocked(const PreflushHotPageState& st) const noexcept;
+    void ReleaseHotPageLocked(u16 idx) noexcept;
+    void PromoteLocked(u32 page);
+    void NoteHostRead(u32 page);
+    void BeginFrameLocked();
+    void CancelQueuedLocked(u32 page);
+    void InvalidatePreflushRangeLocked(DAddr addr, size_t size);
+    void MaybeQueuePreflushLocked(DAddr addr, size_t size);
+    void RecordQueuedPreflushesLocked();
+    void OnSyncDownloadLocked(u32 page, u32 off, u32 len);
+    bool TryConsumePreflush(DAddr page_addr, u32 req_off, u32 req_len, void* guest_ram_dst);
 };
 
 } // namespace VideoCommon

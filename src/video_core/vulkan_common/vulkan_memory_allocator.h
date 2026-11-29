@@ -196,6 +196,12 @@ namespace Vulkan {
         /// Adds its size to the bytes TakeSpilledBytes hands to the texture cache.
         void NoteHostPlacement(VmaAllocation allocation, VkDeviceSize size, bool is_image) const;
 
+    public:
+        [[nodiscard]] VmaAllocator Allocator() const noexcept {
+            return allocator;
+        }
+
+    private:
         const Device &device;                              ///< Device handle.
         VmaAllocator allocator;                           ///< VMA allocator.
         const VkPhysicalDeviceMemoryProperties properties; ///< Physical device memory properties.

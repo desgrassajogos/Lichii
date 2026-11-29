@@ -775,6 +775,10 @@ struct Values {
     SwitchableSetting<bool> render_thread{linkage, false, "render_thread",
                                           Category::RendererAdvanced};
 
+    // Early asynchronous GPU->RAM preflush for hot 4 KiB pages (kill switch for A/B).
+    SwitchableSetting<bool> nx2_preflush{linkage, true, "nx2_preflush",
+                                         Category::RendererAdvanced};
+
 #ifdef __ANDROID__
     SwitchableSetting<bool> use_optimized_vertex_buffers{linkage,
                                                  false,
