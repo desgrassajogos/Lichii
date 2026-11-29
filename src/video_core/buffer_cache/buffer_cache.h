@@ -1713,6 +1713,9 @@ bool BufferCache<P>::DMACopy(
     src_buffer.MarkUsage(copy.src_offset, copy.size);
     dest_buffer.MarkUsage(copy.dst_offset, copy.size);
     runtime.CopyBuffer(dest_buffer, src_buffer, copies, true);
+    if (preflush_enabled) {
+        RecordQueuedPreflushesLocked();
+    }
     if (gpu_written_dest) {
         *gpu_written_dest = tmp_intervals;
     }
@@ -2470,6 +2473,9 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
         download_ranges.Add(orig_device_addr, copy.size);
         buffer.MarkUsage(copy.src_offset, copy.size);
         runtime.CopyBuffer(download_staging.buffer, buffer, copies, false);
+    if (preflush_enabled) {
+        RecordQueuedPreflushesLocked();
+    }
         normalized_copies.push_back(second_copy);
     }
     runtime.PostCopyBarrier();
@@ -2682,6 +2688,9 @@ void BufferCache<P>::BindHostIndexBuffer() {
             std::array<BufferCopy, 1> copies{{BufferCopy{.src_offset = upload_staging.offset, .dst_offset = 0, .size = size}}};
             std::memcpy(upload_staging.mapped_span.data(), draw_state.inline_index_draw_indexes.data(), size);
             runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true);
+            if (preflush_enabled) {
+                RecordQueuedPreflushesLocked();
+            }
         } else {
             buffer.ImmediateUpload(0, draw_state.inline_index_draw_indexes);
         }
