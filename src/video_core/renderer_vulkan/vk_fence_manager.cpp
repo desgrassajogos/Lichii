@@ -22,6 +22,10 @@ void InnerFence::Queue() {
     if (is_stubbed) {
         return;
     }
+    if (!scheduler.RecordedSinceSubmit()) {
+        wait_tick = scheduler.CurrentTick() - 1;
+        return;
+    }
     // Get the current tick so we can wait for it
     wait_tick = scheduler.CurrentTick();
     if (!scheduler.DeferFlush()) {

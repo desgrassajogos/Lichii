@@ -85,9 +85,7 @@ public:
         current_gpu_addr = gpu_addr;
         current_limit = limit;
         ++changes;
-        // Mario Brothership reallocates a lot of times, so use aggressive pre-alloc sizes
-        // std::vector<T> by default uses quadratic growth, but that isn't even enough to satisfy brothership
-        const size_t num_descriptors = ((limit + 0x80000) & (~0x7ffff)) + 1;
+        const size_t num_descriptors = std::bit_ceil(size_t{limit} + 1);
         read_descriptors.resize(Common::DivCeil(num_descriptors, 64U));
         ClearReadDescriptors();
         invalidated = false;
